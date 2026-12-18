@@ -20,8 +20,9 @@ import billboard  # pip install billboard.py
 
 GENRE_TO_CHARTS = {
     # Alternative / Modern Rock
-    "alternative": ["modern-rock-tracks", "alternative-airplay", "alternative-songs"],
-    "alt":         ["modern-rock-tracks", "alternative-airplay", "alternative-songs"],
+    # The old slugs may 404 or redirect to the current chart, losing the date.
+    "alternative": ["alternative-airplay"],
+    "alt":         ["alternative-airplay"],
 
     # Pop / Top 40
     "pop":   ["pop-songs", "radio-songs", "hot-100"],
@@ -106,6 +107,56 @@ def parse_chart_date(date_str: str) -> datetime:
     return datetime.strptime(date_str, "%Y-%m-%d")
 
 
+class _PlaylistChartData(billboard.ChartData):
+    """Compatibility with billboard.py 7.1.0's weekly chart parser.
+
+    TapeDeck uses only current rank, song title and artist. New formatting
+    in optional chart statistics must not invalidate otherwise usable rows.
+    Keep billboard.py's normal HTTP requests and status handling unchanged.
+    """
+
+    def _parseOldStylePage(self, soup):
+        # The base class initially stores the requested date, not the returned
+        # one. Require the parser to extract the actual date from the page.
+        self.date = None
+        super()._parseOldStylePage(soup)
+
+    def _parseNewStylePage(self, soup):
+        date_element = soup.select_one("#chart-date-picker[data-date]")
+        self.date = date_element.get("data-date") if date_element else None
+        if not self.date:
+            raise billboard.BillboardParseException("Chart response is missing its actual issue date")
+        parse_chart_date(self.date)
+
+        try:
+            super()._parseNewStylePage(soup)
+            return
+        except billboard.BillboardParseException as exc:
+            # Do not suppress failures to extract the required fields or
+            # network/access errors. Only optional chart statistics are ignored.
+            if not str(exc).startswith("Failed to parse metadata value:"):
+                raise
+            print(f"[warn] '{self.name}' @ {self.date}: {exc}; retrying row parsing without optional statistics")
+
+        parsed = []
+        for row in soup.select("ul.o-chart-results-list-row"):
+            rank_label = row.select_one(":scope > li:first-child span.c-label")
+            title_label = row.select_one("#title-of-a-story")
+            artist_label = row.select_one("#title-of-a-story + span.c-label")
+            try:
+                rank = int(rank_label.get_text(strip=True)) if rank_label else 0
+            except ValueError as exc:
+                raise billboard.BillboardParseException("Chart row has an invalid rank") from exc
+            title = title_label.get_text(" ", strip=True) if title_label else ""
+            artist = artist_label.get_text(" ", strip=True) if artist_label else ""
+            if rank < 1 or not title or not artist:
+                raise billboard.BillboardParseException("Chart row is missing rank, title or artist")
+            parsed.append(billboard.ChartEntry(title, artist, None, None, None, None, rank, False))
+
+        # Reset any entries partially parsed by billboard.py before its error.
+        self.entries = parsed
+
+
 # -------- Fetch with strict date validation --------
 
 def fetch_chart_entries_strict(chart_slugs: List[str], chart_date: str, limit: int = 40, tolerance_days: int = 7) -> List[ChartEntry]:
@@ -125,18 +176,28 @@ def fetch_chart_entries_strict(chart_slugs: List[str], chart_date: str, limit: i
             continue
         tried.append(slug)
         try:
-            chart = billboard.ChartData(slug, date=chart_date)
+            chart = _PlaylistChartData(slug, date=chart_date)
             # billboard.py returns chart.date (string like '2002-07-13')
             returned_dt = parse_chart_date(chart.date) if chart.date else None
             if not returned_dt or abs((returned_dt - target_dt).days) > tolerance_days:
                 print(f"[warn] '{slug}' @ {chart_date} returned {chart.date} (out of tolerance) — trying next slug.")
                 continue
 
-            entries = [
-                ChartEntry(rank=int(e.rank), artist=str(e.artist), title=str(e.title))
-                for e in chart[:limit]
-            ]
+            entries = []
+            for e in chart[:limit]:
+                rank = int(e.rank)
+                artist = e.artist.strip() if isinstance(e.artist, str) else ""
+                title = e.title.strip() if isinstance(e.title, str) else ""
+                if rank < 1 or not artist or not title:
+                    raise billboard.BillboardParseException("Chart row is missing rank, title or artist")
+                entries.append(ChartEntry(rank=rank, artist=artist, title=title))
             entries.sort(key=lambda x: x.rank)
+            # An access-restricted or incomplete response must not be treated as
+            # a complete chart. TapeDeck normally uses the first 40 tracks.
+            if len(entries) < max(1, min(limit, 10)):
+                raise billboard.BillboardParseException(f"Incomplete chart response: only {len(entries)} usable rows")
+            if entries[0].rank != 1 or len({e.rank for e in entries}) != len(entries):
+                raise billboard.BillboardParseException("Chart rows have missing or duplicate leading ranks")
             if entries:
                 print(f"[ok] Billboard '{slug}' @ {chart.date} • {len(entries)} entries")
                 return entries
@@ -303,3 +364,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
