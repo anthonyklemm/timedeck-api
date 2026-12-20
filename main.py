@@ -40,6 +40,8 @@ from analytics import (
     get_export_split,
     get_zero_result_rate,
     get_recent_activity,
+    get_dashboard,
+    observe_operation,
 )
 
 # -------------------- Config / Logging --------------------
@@ -103,6 +105,7 @@ log.info("--- End Spotify Config ---")
 
 # -------------------- Pydantic Models --------------------
 class SimReq(BaseModel):
+    analytics: Optional[Dict] = None  # Optional first-party analytics; legacy clients still work.
     date: str
     genre: Optional[str] = None
     station: Optional[str] = None
@@ -116,15 +119,18 @@ class Track(BaseModel):
     title: str
 
 class ResolveReq(BaseModel):
+    analytics: Optional[Dict] = None  # Optional first-party analytics; legacy clients still work.
     tracks: List[Track]
     limit: Optional[int] = 50
 
 class AppleCreateRequest(BaseModel):
+    analytics: Optional[Dict] = None  # Optional first-party analytics; legacy clients still work.
     userToken: str
     name: str # Frontend will send the pre-formatted name
     tracks: List[Track]
 
 class SpotifyCreateRequest(BaseModel):
+    analytics: Optional[Dict] = None  # Optional first-party analytics; legacy clients still work.
     accessToken: str # Frontend sends the token it stored
     name: str # Frontend will send the pre-formatted name
     tracks: List[Track]
@@ -145,8 +151,11 @@ app.add_middleware(
 # Initialize analytics database on startup
 @app.on_event("startup")
 async def startup_event():
-    init_db()
-    log.info("Analytics database initialized on startup.")
+    try:
+        init_db()
+        log.info("Analytics database initialized on startup.")
+    except Exception:
+        log.exception("Analytics initialization failed; core API will remain available.")
 
 # -------------------- General Utils --------------------
 def _norm_key(artist: str, title: str) -> str:
@@ -329,6 +338,7 @@ def health():
     return {"ok": True, "ts": datetime.utcnow().isoformat() + "Z"}
 
 @app.post("/v1/simulate")
+@observe_operation("generation")
 def simulate_playlist(req: SimReq):
     try:
         slugs = resolve_candidate_slugs(req.station, req.genre)
@@ -349,6 +359,7 @@ def simulate_playlist(req: SimReq):
         raise HTTPException(status_code=500, detail=f"simulate failed: {e}")
 
 @app.post("/v1/yt/resolve")
+@observe_operation("youtube_resolve")
 def yt_resolve(req: ResolveReq):
     conn = None
     try:
@@ -392,6 +403,7 @@ def apple_dev_token():
         raise HTTPException(status_code=500, detail=f"apple/dev-token failed: {e}")
 
 @app.post("/v1/apple/create-playlist")
+@observe_operation("apple_export")
 def apple_create_playlist(req: AppleCreateRequest):
     # UPDATED: Playlist name comes from request directly
     playlist_name = req.name
@@ -572,6 +584,7 @@ async def spotify_callback(code: Optional[str] = None, error: Optional[str] = No
          return RedirectResponse(error_url)
 
 @app.post("/v1/spotify/create-playlist")
+@observe_operation("spotify_export")
 async def spotify_create_playlist(req: SpotifyCreateRequest):
     access_token = req.accessToken
     # UPDATED: Playlist name comes from request directly
@@ -633,7 +646,7 @@ def root():
 
 # ---------- Analytics Endpoints ----------
 @app.post("/v1/events")
-async def ingest_event(event: EventIn):
+def ingest_event(event: EventIn):
     """Ingest a single analytics event."""
     success = save_event(event)
     if not success:
@@ -681,3 +694,12 @@ def analytics_zero_result_rate():
 def analytics_recent_activity(limit: int = Query(20, ge=1, le=100)):
     """Get recent activity feed."""
     return get_recent_activity(limit=limit)
+
+@app.get("/v2/analytics/dashboard")
+def analytics_dashboard(range: str = Query("30d", pattern="^(today|7d|30d|90d|all)$")):
+    """Public aggregate dashboard; no raw events, identifiers or exact search dates."""
+    try:
+        return get_dashboard(range)
+    except Exception:
+        log.exception("Analytics dashboard unavailable")
+        raise HTTPException(status_code=503, detail="Analytics temporarily unavailable")
