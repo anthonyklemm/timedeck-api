@@ -149,7 +149,7 @@ app.add_middleware(
     max_age=600,
 )
 
-app.include_router(create_cassette_router(CACHE_DIR))
+# The production Render service has its persistent disk mounted at /var/data.\n# Keep existing analytics and YouTube cache paths unchanged.\nCASSETTE_CACHE_DIR = "/var/data" if os.getenv("RENDER") == "true" else CACHE_DIR\napp.include_router(create_cassette_router(CASSETTE_CACHE_DIR))
 
 # Initialize analytics database on startup
 @app.on_event("startup")
