@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -109,6 +109,25 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual(d["services"]["spotify"]["empty"],1)
         self.assertEqual(d["overview"]["spotify_exports"],0)
         self.assertEqual(len(d["series"]),30)
+
+    def test_mixed_legacy_time_formats(self):
+        now = a.utcnow() - timedelta(days=1)
+        aware = now.replace(tzinfo=timezone.utc)
+        offset = aware.astimezone(timezone(-timedelta(hours=5)))
+        legacy = [now.isoformat(), aware.isoformat() + "Z",
+                  now.isoformat() + "Z", offset.isoformat(), "invalid timestamp"]
+        with sqlite3.connect(a.ANALYTICS_DB) as c:
+            for ts in legacy:
+                c.execute("INSERT INTO events(ts,event,anon_user_id,session_id,props_json) VALUES(?,?,?,?,?)",
+                    (ts, "search_results", "old-browser", "old-session",
+                     json.dumps({"query": "2002-07-01 - Alternative", "result_count": 17})))
+        for period in ("7d", "30d", "90d", "all"):
+            d = a.get_dashboard(period)
+            self.assertEqual(d["overview"]["generated"], 4)
+            self.assertEqual(sum(r["generated"] for r in d["series"]), 4)
+            self.assertEqual(d["decades"], [{"decade": "2000s", "count": 4}])
+        with sqlite3.connect(a.ANALYTICS_DB) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM events").fetchone()[0], 5)
 
     def test_empty_and_range(self):
         d=a.get_dashboard("30d")

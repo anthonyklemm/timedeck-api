@@ -54,6 +54,21 @@ def _stamp(dt):
     return dt.isoformat(timespec="microseconds")
 
 
+def _legacy_timestamp(raw):
+    """Normalize old naive, UTC-offset and redundant-offset-Z timestamps to UTC."""
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    # Earlier clients stored strings such as 2025-11-11T16:51:01.250000+00:00Z.
+    if re.search(r"[+-]\d{2}:\d{2}Z$", value):
+        value = value[:-1]
+    try:
+        dt = datetime.fromisoformat(value)
+        return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
 def _conn():
     os.makedirs(CACHE_DIR, exist_ok=True)
     conn = sqlite3.connect(ANALYTICS_DB, timeout=1.0)
@@ -277,15 +292,23 @@ def _legacy_record(row):
     return None
 
 
-def _read_range(conn, start, end, cutoff):
-    start_s, end_s = start.isoformat() if start.microsecond == 0 else _stamp(start), _stamp(end)
-    result = []
-    legacy_end = min(end_s, cutoff)
-    if start_s < legacy_end:
-        for row in conn.execute("SELECT ts,event,anon_user_id,session_id,props_json FROM events WHERE ts>=? AND ts<? ORDER BY ts", (start_s, legacy_end)):
-            normalized = _legacy_record(row)
-            if normalized:
-                result.append(normalized)
+def _legacy_records(conn, cutoff):
+    """Read the frozen legacy events once and normalize timestamps without mutating history."""
+    records = []
+    cutoff_dt = datetime.fromisoformat(cutoff)
+    for row in conn.execute("SELECT ts,event,'','',props_json FROM events WHERE event IN ('search_results','search_zero_results','error_client','export_success','export_error')"):
+        dt = _legacy_timestamp(row[0])
+        if dt is None or dt >= cutoff_dt:
+            continue
+        normalized = _legacy_record((_stamp(dt), *row[1:]))
+        if normalized:
+            records.append(normalized)
+    return records
+
+
+def _read_range(conn, start, end, legacy):
+    start_s, end_s = _stamp(start), _stamp(end)
+    result = [r for r in legacy if start_s <= r[0] < end_s]
     for ts,event,uid,sid,raw in conn.execute(
         "SELECT ts,event,anon_user_id,session_id,props_json FROM analytics_v2 WHERE ts>=? AND ts<? AND is_test=0 ORDER BY ts", (start_s,end_s)
     ):
@@ -350,9 +373,10 @@ def get_dashboard(range_key="30d"):
     days = RANGES[range_key]
     with _connection() as conn:
         cutoff = conn.execute("SELECT value FROM analytics_meta WHERE key='v2_started_at'").fetchone()[0]
+        legacy = _legacy_records(conn, cutoff)
         if days is None:
             candidates = [x for x in (
-                conn.execute("SELECT MIN(ts) FROM events WHERE ts<?",(cutoff,)).fetchone()[0],
+                min((r[0] for r in legacy), default=None),
                 conn.execute("SELECT MIN(ts) FROM analytics_v2 WHERE is_test=0").fetchone()[0],
                 cutoff,
             ) if x]
@@ -361,8 +385,8 @@ def get_dashboard(range_key="30d"):
             start = midnight - timedelta(days=days-1)
         # Half-open windows; compare complete preceding period at equivalent time of day.
         end = now
-        records = _read_range(conn,start,end,cutoff)
-        previous = _overview(_read_range(conn,start-timedelta(days=days),end-timedelta(days=days),cutoff)) if days else None
+        records = _read_range(conn,start,end,legacy)
+        previous = _overview(_read_range(conn,start-timedelta(days=days),end-timedelta(days=days),legacy)) if days else None
         client_since = conn.execute("SELECT MIN(ts) FROM analytics_v2 WHERE event='page_view' AND is_test=0").fetchone()[0]
         visitor_ids = {uid for _,event,uid,_,_ in records if event=="page_view" and uid}
         returning = 0
