@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 # Added RedirectResponse
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
+from cassette_links import create_router as create_cassette_router
 
 # --- Import simulator bits ---
 from playlist_creator import (
@@ -147,6 +148,11 @@ app.add_middleware(
     allow_headers=["*"],
     max_age=600,
 )
+
+# The production Render service has its persistent disk mounted at /var/data.
+# Keep existing analytics and YouTube cache paths unchanged.
+CASSETTE_CACHE_DIR = "/var/data" if os.getenv("RENDER") == "true" else CACHE_DIR
+app.include_router(create_cassette_router(CASSETTE_CACHE_DIR))
 
 # Initialize analytics database on startup
 @app.on_event("startup")
@@ -703,3 +709,4 @@ def analytics_dashboard(range: str = Query("30d", pattern="^(today|7d|30d|90d|al
     except Exception:
         log.exception("Analytics dashboard unavailable")
         raise HTTPException(status_code=503, detail="Analytics temporarily unavailable")
+
