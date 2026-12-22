@@ -20,10 +20,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from cassette_links import create_router as create_cassette_router
+from chart_catalog import ChartSelectionError, parse_selection, public_catalog, resolve_chart
+from youtube_resolver import VideoCache, VIDEO_ID, key_for, resolve_tracks
 
 # --- Import simulator bits ---
 from playlist_creator import (
-    resolve_candidate_slugs,
     nearest_billboard_chart_date,
     fetch_chart_entries_strict,
     simulate_rotations,
@@ -57,7 +58,6 @@ ALLOWED = os.getenv(
 ).split(",")
 CACHE_DIR = os.getenv("CACHE_DIR", "/data")  # Render persistent disk path
 os.makedirs(CACHE_DIR, exist_ok=True)
-CACHE_DB = os.path.join(CACHE_DIR, "yt_cache.sqlite")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://tapedecktimemachine.com/app.html") # URL to redirect back to after Spotify auth
 
 # --- YouTube/Discogs Config ---
@@ -150,9 +150,10 @@ app.add_middleware(
 )
 
 # The production Render service has its persistent disk mounted at /var/data.
-# Keep existing analytics and YouTube cache paths unchanged.
+# Keep the existing analytics database and old unverified YouTube cache untouched.
 CASSETTE_CACHE_DIR = "/var/data" if os.getenv("RENDER") == "true" else CACHE_DIR
 app.include_router(create_cassette_router(CASSETTE_CACHE_DIR))
+YT_VERIFIED_CACHE_DIR = CASSETTE_CACHE_DIR
 
 # Initialize analytics database on startup
 @app.on_event("startup")
@@ -162,89 +163,6 @@ async def startup_event():
         log.info("Analytics database initialized on startup.")
     except Exception:
         log.exception("Analytics initialization failed; core API will remain available.")
-
-# -------------------- General Utils --------------------
-def _norm_key(artist: str, title: str) -> str:
-    def clean(s: str) -> str:
-        s = s.lower()
-        s = re.sub(r"[^\w\s]", " ", s)
-        s = re.sub(r"\s+", " ", s).strip()
-        return s
-    return f"{clean(artist)} :: {clean(title)}"
-
-def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(CACHE_DB)
-    # Increased timeout and set journal mode for Render disk I/O
-    conn.execute("PRAGMA busy_timeout = 5000;")
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, video_id TEXT, ts INTEGER)")
-    return conn
-
-def _cache_get(conn: sqlite3.Connection, k: str) -> Optional[str]:
-    try:
-        cur = conn.execute("SELECT video_id FROM cache WHERE k=?", (k,))
-        row = cur.fetchone()
-        return row[0] if row else None
-    except sqlite3.Error as e:
-        log.error(f"SQLite cache_get error for key '{k}': {e}")
-        return None
-
-
-def _cache_put(conn: sqlite3.Connection, k: str, vid: str) -> None:
-    try:
-        conn.execute("INSERT OR REPLACE INTO cache (k, video_id, ts) VALUES (?,?,?)", (k, vid, int(time.time())))
-        conn.commit()
-    except sqlite3.Error as e:
-        log.error(f"SQLite cache_put error for key '{k}': {e}")
-
-
-def _extract_video_id(u: str) -> Optional[str]:
-    m = re.search(r"[?&]v=([A-Za-z0-9_-]{11})", u) or re.search(r"youtu\.be/([A-Za-z0-9_-]{11})", u)
-    return m.group(1) if m else None
-
-def _discogs_find_video_id(artist: str, title: str) -> Optional[str]:
-    if not DISCOGS_TOKEN:
-        return None
-    q = f"{artist} - {title}"
-    try:
-        r = requests.get(
-            "https://api.discogs.com/database/search",
-            params={"q": q, "per_page": 1, "page": 1, "token": DISCOGS_TOKEN},
-            timeout=12,
-        )
-        if r.status_code == 429:
-            log.warning("Discogs rate limit hit.")
-            time.sleep(5)
-            return None
-        if r.status_code != 200:
-             log.warning(f"Discogs search for '{q}' failed: Status {r.status_code}")
-             return None
-        results = r.json().get("results", [])
-        if not results:
-            return None
-
-        res_url = results[0].get("resource_url")
-        if not res_url:
-            return None
-
-        time.sleep(1.1)
-        d_headers = {"User-Agent": "TapeDeckTimeMachine/1.0 (+https://tapedecktimemachine.com)"}
-        d = requests.get(res_url, headers=d_headers, timeout=12)
-        if d.status_code != 200:
-             log.warning(f"Discogs fetch for resource '{res_url}' failed: Status {d.status_code}")
-             return None
-
-        for v in d.json().get("videos", []) or []:
-            uri = v.get("uri") or ""
-            if "youtube.com" in uri or "youtu.be" in uri:
-                vid = _extract_video_id(uri)
-                if vid:
-                    return vid
-    except requests.RequestException as e:
-        log.warning(f"Discogs request failed for '{q}': {e}")
-    except Exception as e:
-         log.exception(f"Unexpected error in Discogs lookup for '{q}': {e}")
-    return None
 
 # --- Apple Music Utils ---
 def _require_apple_keys():
@@ -343,56 +261,77 @@ def _spotify_add_tracks_to_playlist(token: str, playlist_id: str, track_uris: Li
 def health():
     return {"ok": True, "ts": datetime.utcnow().isoformat() + "Z"}
 
+@app.get("/v1/charts/availability")
+def charts_availability():
+    return public_catalog()
+
+
 @app.post("/v1/simulate")
 @observe_operation("generation")
 def simulate_playlist(req: SimReq):
     try:
-        slugs = resolve_candidate_slugs(req.station, req.genre)
-        d = datetime.strptime(req.date, "%Y-%m-%d")
-        chart_date = nearest_billboard_chart_date(d)
-        log.info(f"Simulating playlist for date={req.date}, genre={req.genre}, station={req.station}, hours={req.hours}. Using chart date: {chart_date}")
-        entries = fetch_chart_entries_strict(slugs, chart_date, limit=req.limit, tolerance_days=7)
+        chart = resolve_chart(req.station, req.genre)
+        selected = parse_selection(req.date, chart)
+        d = datetime.combine(selected, datetime.min.time())
+        try:
+            seed = int(req.seed or "97")
+        except (TypeError, ValueError):
+            raise ChartSelectionError("Seed must be a whole number.") from None
+    except ChartSelectionError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
+    chart_date = chart.start if req.date == chart.start else nearest_billboard_chart_date(d)
+    try:
+        result = fetch_chart_entries_strict(
+            list(chart.slugs), chart_date, limit=req.limit, tolerance_days=7,
+            issue_min=chart.start, excluded_ranges=chart.gaps, with_metadata=True)
         start_dt = d.replace(hour=6, minute=0, second=0, microsecond=0)
         spins = simulate_rotations(
-            entries=entries, start_time=start_dt, hours=req.hours,
+            entries=result.entries, start_time=start_dt, hours=req.hours,
             average_song_minutes=3.5, min_gap_minutes=req.repeat_gap_min,
-            seed=int(req.seed or "97"),
+            seed=seed,
         )
-        log.info(f"Simulation complete. Generated {len(spins)} spins.")
-        return {"tracks": [{"timestamp": s.timestamp.isoformat(timespec="minutes"), "artist": s.artist, "title": s.title, "source_rank": s.source_rank} for s in spins]}
-    except Exception as e:
-        log.exception("simulate failed")
-        raise HTTPException(status_code=500, detail=f"simulate failed: {e}")
+        log.info("Simulation complete. Generated %d spins from %s.", len(spins), chart.genre)
+        return {"tracks": [{"timestamp": spin.timestamp.isoformat(timespec="minutes"), "artist": spin.artist,
+                            "title": spin.title, "source_rank": spin.source_rank} for spin in spins],
+                "chart": {"name":chart.name,"genre":chart.genre,"issue_date":result.issue_date}}
+    except Exception:
+        log.exception("Historical chart generation failed")
+        raise HTTPException(status_code=503, detail=f"{chart.name} could not be retrieved for that week. Try a nearby date or another genre.") from None
+
 
 @app.post("/v1/yt/resolve")
 @observe_operation("youtube_resolve")
 def yt_resolve(req: ResolveReq):
-    conn = None
     try:
-        conn = _db()
-        ids, seen = [], set()
-        log.info(f"Resolving YouTube IDs for {len(req.tracks)} tracks (limit {req.limit or 50}).")
-        for i, t in enumerate(req.tracks):
-            if len(ids) >= (req.limit or 50): break
-            k = _norm_key(t.artist, t.title)
-            vid = _cache_get(conn, k)
-            source = "cache"
-            if not vid:
-                time.sleep(0.6) # Increased Discogs delay slightly more
-                vid = _discogs_find_video_id(t.artist, t.title)
-                source = "discogs"
-                if vid: _cache_put(conn, k, vid)
-                else: log.warning(f"YT Resolve: Failed via Discogs for '{t.artist} - {t.title}'")
-            if vid and vid not in seen:
-                seen.add(vid); ids.append(vid)
-            elif vid in seen: log.debug(f"YT Resolve ({i+1}): Duplicate skipped for '{t.artist} - {t.title}'")
-        log.info(f"YouTube resolution finished. Found {len(ids)} unique IDs.")
-        return {"ids": ids}
-    except Exception as e:
-        log.exception("yt/resolve failed")
-        raise HTTPException(status_code=500, detail=f"yt/resolve failed: {e}")
+        result = resolve_tracks(req.tracks, req.limit or 50, YT_VERIFIED_CACHE_DIR, DISCOGS_TOKEN)
+        log.info("YouTube resolution: %d/%d spins matched, %d deferred",result["matched_count"],
+                 result["considered_count"],result["deferred_count"])
+        return result
+    except Exception:
+        log.exception("YouTube resolver failed")
+        raise HTTPException(status_code=503,detail="YouTube matching is temporarily unavailable. Your generated playlist is still available.") from None
+
+
+class VideoReport(BaseModel):
+    artist: str = Field(min_length=1,max_length=240)
+    title: str = Field(min_length=1,max_length=240)
+    video_id: str = Field(min_length=11,max_length=11)
+
+
+@app.post("/v1/yt/report")
+def yt_report(req: VideoReport):
+    if not VIDEO_ID.fullmatch(req.video_id):
+        raise HTTPException(status_code=422,detail="Invalid video ID")
+    cache=None
+    try:
+        cache=VideoCache(YT_VERIFIED_CACHE_DIR)
+        return {"recorded":cache.report(key_for(req.artist,req.title),req.video_id)}
+    except sqlite3.Error:
+        return {"recorded":False}
     finally:
-        if conn: conn.close()
+        if cache:
+            cache.close()
+
 
 # ---------- Apple Music Endpoints ----------
 @app.get("/v1/apple/dev-token")
