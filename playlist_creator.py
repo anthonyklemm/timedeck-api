@@ -18,47 +18,8 @@ import billboard  # pip install billboard.py
 
 # -------- Mapping: Genre/Station → candidate Billboard slugs (ordered by history) --------
 
-GENRE_TO_CHARTS = {
-    # Alternative / Modern Rock
-    # The old slugs may 404 or redirect to the current chart, losing the date.
-    "alternative": ["alternative-airplay"],
-    "alt":         ["alternative-airplay"],
+from chart_catalog import resolve_chart, title_matches_slug
 
-    # Pop / Top 40
-    "pop":   ["pop-songs", "radio-songs", "hot-100"],
-    "top40": ["pop-songs", "radio-songs", "hot-100"],
-    "chr":   ["pop-songs", "radio-songs", "hot-100"],
-
-    # Rock
-    "rock":            ["mainstream-rock", "rock-songs", "hot-100"],
-    "mainstream-rock": ["mainstream-rock", "rock-songs", "hot-100"],
-
-    # AAA
-    "aaa":               ["adult-alternative-songs", "triple-a", "radio-songs"],
-    "adult-alternative": ["adult-alternative-songs", "triple-a", "radio-songs"],
-
-    # Country / Hip-hop / Latin
-    "country": ["country-songs", "hot-100"],
-    "hiphop":  ["r-b-hip-hop-songs", "hot-100"],
-    "rnb":     ["r-b-hip-hop-songs", "hot-100"],
-    "latin":   ["latin-songs", "hot-100"],
-
-    # Fallback bucket
-    "hot100":  ["hot-100"],
-}
-
-STATION_TO_GENRE = {
-    # LA
-    "kroq": "alternative",
-    "kiis": "pop",
-    # NYC
-    "z100": "pop",
-    # Chicago
-    "wxrt": "aaa",
-    "q101": "alternative",
-    # Tampa example
-    "97x": "alternative",
-}
 
 # -------- Data types --------
 
@@ -79,20 +40,8 @@ class Spin:
 # -------- Helpers: resolve chart set, date logic --------
 
 def resolve_candidate_slugs(station: Optional[str], genre: Optional[str]) -> List[str]:
-    g = None
-    if station:
-        key = "".join(c for c in station.lower() if c.isalnum())
-        for k, gg in STATION_TO_GENRE.items():
-            if k in key:
-                g = gg
-                break
-    if not g and genre:
-        g = genre.lower().strip()
-
-    if g and g in GENRE_TO_CHARTS:
-        return GENRE_TO_CHARTS[g]
-    # Ultimate fallback
-    return ["hot-100"]
+    # Only aliases for the same historical series, never another genre.
+    return list(resolve_chart(station, genre).slugs)
 
 
 def nearest_billboard_chart_date(user_date: datetime) -> str:
@@ -159,7 +108,16 @@ class _PlaylistChartData(billboard.ChartData):
 
 # -------- Fetch with strict date validation --------
 
-def fetch_chart_entries_strict(chart_slugs: List[str], chart_date: str, limit: int = 40, tolerance_days: int = 7) -> List[ChartEntry]:
+@dataclass(frozen=True)
+class ChartResult:
+    entries: List[ChartEntry]
+    slug: str
+    issue_date: str
+
+
+def fetch_chart_entries_strict(chart_slugs: List[str], chart_date: str, limit: int = 40,
+                               tolerance_days: int = 7, *, issue_min: Optional[str] = None,
+                               excluded_ranges=(), with_metadata: bool = False) -> List[ChartEntry] | ChartResult:
     """
     Try slugs in order; ensure the chart returned is within ±tolerance_days of requested chart_date.
     If not, try next slug. If none match, raise.
@@ -177,10 +135,16 @@ def fetch_chart_entries_strict(chart_slugs: List[str], chart_date: str, limit: i
         tried.append(slug)
         try:
             chart = _PlaylistChartData(slug, date=chart_date)
+            if chart.title and not title_matches_slug(slug, chart.title):
+                raise billboard.BillboardParseException("Chart response returned a different series")
             # billboard.py returns chart.date (string like '2002-07-13')
             returned_dt = parse_chart_date(chart.date) if chart.date else None
             if not returned_dt or abs((returned_dt - target_dt).days) > tolerance_days:
                 print(f"[warn] '{slug}' @ {chart_date} returned {chart.date} (out of tolerance) — trying next slug.")
+                continue
+            if ((issue_min and chart.date < issue_min) or
+                    any(start <= chart.date <= end for start, end in excluded_ranges)):
+                print(f"[warn] '{slug}' returned an unavailable issue date {chart.date}")
                 continue
 
             entries = []
@@ -200,7 +164,7 @@ def fetch_chart_entries_strict(chart_slugs: List[str], chart_date: str, limit: i
                 raise billboard.BillboardParseException("Chart rows have missing or duplicate leading ranks")
             if entries:
                 print(f"[ok] Billboard '{slug}' @ {chart.date} • {len(entries)} entries")
-                return entries
+                return ChartResult(entries, slug, chart.date) if with_metadata else entries
         except Exception as e:
             last_err = e
             print(f"[warn] Fetch failed for '{slug}' @ {chart_date}: {e}")
@@ -359,7 +323,7 @@ def main():
     print(f"[ok] Wrote CSV: {csv_path}")
     print(f"[ok] Wrote M3U: {m3u_path}")
     if args.station:
-        print("[note] Station→genre mapping is heuristic; tweak STATION_TO_GENRE / GENRE_TO_CHARTS if needed.")
+        print("[note] Station→genre mapping is heuristic; tweak the chart catalog if needed.")
 
 
 if __name__ == "__main__":
